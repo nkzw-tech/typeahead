@@ -77,9 +77,18 @@ export default function useTypeahead<T>({
   const [open, setOpen] = useState(false);
   const [focused, setFocused] = useState(false);
   const [highlight, setHighlight] = useState({ dataSource, index: autoHighlight ? 0 : -1, query });
-  useSyncExternalStore(dataSource.subscribe, dataSource.getSnapshot, dataSource.getSnapshot);
+  const revision = useSyncExternalStore(
+    dataSource.subscribe,
+    dataSource.getSnapshot,
+    dataSource.getSnapshot,
+  );
+  const matches = useMemo(
+    () => (query ? dataSource.getQueryResults(query) : []),
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- Entries change in place when the revision advances.
+    [dataSource, query, revision],
+  );
   const results = (() => {
-    let entries = query ? dataSource.getQueryResults(query) : (emptySuggestions ?? []);
+    let entries = query ? matches : (emptySuggestions ?? matches);
     if (
       createEntry &&
       query.trim() &&
@@ -88,7 +97,7 @@ export default function useTypeahead<T>({
     ) {
       entries = [createEntry(query), ...entries];
     }
-    return entries.filter(({ value }) => !ignoreList?.has(value));
+    return ignoreList ? entries.filter(({ value }) => !ignoreList.has(value)) : entries.slice();
   })();
   const isOpen = open && !disabled && !readOnly;
   const highlightedIndex = Math.min(

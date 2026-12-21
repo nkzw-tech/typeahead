@@ -34,6 +34,7 @@
     "./package.json": "./package.json"
   },
   "scripts": {
+    "bench": "vp run build && node --expose-gc scripts/benchmark.ts",
     "build": "vp pack",
     "dev": "vp dev --host 127.0.0.1",
     "prepare": "vp config",

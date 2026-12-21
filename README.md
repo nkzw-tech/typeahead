@@ -542,6 +542,16 @@ This runs formatting, linting, type checking, unit tests, the library build, a p
 
 For a focused test run, use `vp test run` with a test-file path. `vp run test:browser` runs the browser tests separately.
 
+### Benchmarking Search
+
+Run `vp run bench` to build the package and benchmark its core with 10,000 generated names and aliases. Pass an entry count to try a larger dataset, for example `vp run bench 50000`.
+
+The benchmark estimates retained JavaScript heap after garbage collection. The index figure measures what the data source adds to existing entries. The total includes the index, entries, IDs, labels, and parsed tokens. The generated entries use `null` for application data. These figures exclude the temporary input array and do not measure peak usage during indexing.
+
+Timings are the median of nine samples after three warmups. Creation and indexing times cover the entire dataset. Search times are per query, including each keystroke in the handle sequence. The first shared-prefix lookup uses a fresh index where every label starts with the same word. The remaining searches reuse an index. Updates replace one existing entry and its alias.
+
+Compare runs on the same machine and Node version. For startup cost, use the combined creation and indexing measurement. The index stores both initials and longer prefixes to reduce the number of candidates scanned during searches.
+
 ### Building
 
 Build the package with:

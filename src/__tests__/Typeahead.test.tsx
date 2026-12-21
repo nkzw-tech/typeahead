@@ -45,6 +45,20 @@ test('selects with keyboard, maintains active-descendant, and closes after selec
   expect(input.getAttribute('aria-activedescendant')).toBeNull();
 });
 
+test('reuses matches during navigation and refreshes them when the source changes', () => {
+  const source = createSource();
+  const lookup = vi.spyOn(source, 'getQueryResults');
+  const { input } = setup({ dataSource: source });
+  query(input, 'al');
+  expect(lookup).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(input, { key: 'ArrowDown' });
+  fireEvent.keyDown(input, { key: 'ArrowUp' });
+  expect(lookup).toHaveBeenCalledTimes(1);
+  act(() => source.addEntries([new TypeaheadDataSourceEntry('Almond', '3', '3')]));
+  expect(screen.getAllByRole('option')).toHaveLength(3);
+  expect(lookup).toHaveBeenCalledTimes(2);
+});
+
 test.each([{ isComposing: true }, { keyCode: 229 }])('does not intercept IME keys: %j', (init) => {
   const { input, onSelect } = setup();
   query(input, '東');

@@ -7,6 +7,13 @@ type QueryCallback<T> = (
 type QueryHandler = (value: string) => void;
 
 const QUERY_DELAY = 100;
+const PREFIX_LENGTH = 3;
+
+// All prefixes of an entry share a slot. Clearing it releases the old entry
+// immediately without having to find and splice it out of each array.
+type Slot<T> = { entry: TypeaheadDataSourceEntry<T> | null };
+type RankedTokens<T> = Array<Array<[token: string, slot: Slot<T>]>>;
+type Buckets<T> = Map<number | string, { removed: number; slots: Array<Slot<T>> }>;
 
 export class TypeaheadDataSource<T> {
   private listeners = new Set<() => void>();
@@ -29,63 +36,59 @@ export class TypeaheadDataSource<T> {
     }
   }
 
-  private pendingQuery: ReturnType<typeof setTimeout> | null;
-  private queryCallbacks: Set<QueryCallback<T>>;
-  private mostRecentQuery: string;
-  private entriesSet: Set<string>;
-  private entryBuckets: Map<number, Set<TypeaheadDataSourceEntry<T>>>;
-  private keywordBuckets: Map<number, Set<TypeaheadDataSourceEntry<T>>>;
-  private previousQueries: Set<string>;
+  private pendingQuery: ReturnType<typeof setTimeout> | null = null;
+  private queryCallbacks = new Set<QueryCallback<T>>();
+  private mostRecentQuery = '';
+  private entries = new Map<string, Slot<T>>();
+  private entryBuckets: Buckets<T> = new Map();
+  private keywordBuckets: Buckets<T> = new Map();
+  private previousQueries = new Set<string>();
 
   constructor(
     private readonly queryHandler: QueryHandler | null = null,
     private readonly maxResults = 10,
-  ) {
-    this.pendingQuery = null;
-    this.queryCallbacks = new Set();
-    this.mostRecentQuery = '';
-    this.entriesSet = new Set();
-    this.entryBuckets = new Map();
-    this.keywordBuckets = new Map();
-    this.previousQueries = new Set();
-  }
+  ) {}
 
   addEntries(entries: ReadonlyArray<TypeaheadDataSourceEntry<T>>) {
-    const uniqueEntries: Array<TypeaheadDataSourceEntry<T>> = [];
-    const intermediateEntryBuckets: Array<Array<TypeaheadDataSourceEntry<T>>> = [];
-
-    entries.forEach((entry) => {
-      const value = entry.value;
-      if (!this.entriesSet.has(value)) {
-        uniqueEntries.push(entry);
-        this.entriesSet.add(value);
-        const index = entry.tokens.length - 1;
-        if (index < 0) {
-          return;
-        }
-        if (!intermediateEntryBuckets[index]) {
-          intermediateEntryBuckets[index] = [];
-        }
-        intermediateEntryBuckets[index].push(entry);
+    const byLength: Array<RankedTokens<T>> = [];
+    const size = this.entries.size;
+    for (const entry of entries) {
+      if (this.entries.has(entry.value)) {
+        continue;
       }
-    });
+      const slot = { entry };
+      this.entries.set(entry.value, slot);
 
-    intermediateEntryBuckets.forEach((entryBucket, index) => {
-      for (let ii = 0; ii <= index; ii++) {
-        for (let jj = 0; jj < entryBucket.length; jj++) {
-          const entry = entryBucket[jj];
-          this.insertEntry(this.entryBuckets, entry.tokens[ii].codePointAt(0)!, entry);
-        }
+      // A label's first word with a given initial ranks all its prefixes,
+      // including those from later words and aliases with that initial.
+      const group = (byLength[entry.tokens.length] ??= []);
+      const positions = new Map<number, number>();
+      for (const [index, token] of entry.tokens.entries()) {
+        const initial = token.codePointAt(0)!;
+        const rank = positions.get(initial) ?? index;
+        positions.set(initial, rank);
+        (group[rank] ??= []).push([token, slot]);
       }
-    });
-
-    for (const entry of uniqueEntries) {
       for (const token of entry.keywordTokens) {
-        this.insertEntry(this.keywordBuckets, token.codePointAt(0)!, entry);
+        const rank = positions.get(token.codePointAt(0)!);
+        if (rank === undefined) {
+          insertToken(this.keywordBuckets, token, slot);
+        } else {
+          group[rank].push([token, slot]);
+        }
       }
     }
 
-    if (uniqueEntries.length) {
+    // Visit the groups in order of word count, then word position.
+    byLength.forEach((group) => {
+      group.forEach((pairs) => {
+        for (const [token, slot] of pairs) {
+          insertToken(this.entryBuckets, token, slot);
+        }
+      });
+    });
+
+    if (this.entries.size !== size) {
       this.revision++;
       for (const listener of this.listeners) {
         listener();
@@ -95,19 +98,25 @@ export class TypeaheadDataSource<T> {
   }
 
   updateEntry(entry: TypeaheadDataSourceEntry<T>) {
-    this.entriesSet.delete(entry.value);
+    const slot = this.entries.get(entry.value);
+    if (slot?.entry) {
+      const previous = slot.entry;
+      this.entries.delete(entry.value);
+      slot.entry = null;
 
-    for (const buckets of [this.entryBuckets, this.keywordBuckets]) {
-      for (const bucket of buckets.values()) {
-        for (const currentEntry of bucket) {
-          if (currentEntry.value === entry.value) {
-            bucket.delete(currentEntry);
-            break;
-          }
-        }
+      // Count each affected bucket once, including aliases ranked with the label.
+      const labels = new Set<number | string>();
+      const keywords = new Set<number | string>();
+      for (const token of previous.tokens) {
+        labels.add(token.codePointAt(0)!).add(bucketKey(token));
       }
+      for (const token of previous.keywordTokens) {
+        const initial = token.codePointAt(0)!;
+        (labels.has(initial) ? labels : keywords).add(initial).add(bucketKey(token));
+      }
+      removeEntry(this.entryBuckets, labels);
+      removeEntry(this.keywordBuckets, keywords);
     }
-
     this.addEntries([entry]);
   }
 
@@ -118,11 +127,12 @@ export class TypeaheadDataSource<T> {
     }
 
     this.mostRecentQuery = value;
-    if (!this.queryCallbacks.size && !this.listeners.size) {
+    if (!this.queryCallbacks.size && (!this.listeners.size || !this.queryHandler)) {
       return;
     }
 
-    const results = this.getQueryResults(value);
+    const tokens = parseSearchTokens(value);
+    const results = this.findMatches(tokens);
     for (const callback of this.queryCallbacks) {
       callback(value, results);
     }
@@ -130,7 +140,7 @@ export class TypeaheadDataSource<T> {
     const query = value.trim();
     if (
       this.maxResults > 0 &&
-      parseSearchTokens(query).length &&
+      tokens.length &&
       this.queryHandler &&
       results.length < this.maxResults &&
       !this.previousQueries.has(query)
@@ -144,47 +154,68 @@ export class TypeaheadDataSource<T> {
   }
 
   getQueryResults(value: string): ReadonlyArray<TypeaheadDataSourceEntry<T>> {
-    const results: Set<TypeaheadDataSourceEntry<T>> = new Set();
-    const queryTokens = parseSearchTokens(value);
-    if (!queryTokens.length || this.maxResults <= 0) {
-      return [];
-    }
-    const firstCharCode = queryTokens[0].codePointAt(0)!;
-    const eligibleEntries = this.entryBuckets.get(firstCharCode);
+    return this.findMatches(parseSearchTokens(value));
+  }
 
-    if (eligibleEntries) {
-      for (const entry of eligibleEntries) {
-        const entryTokens = entry.tokens;
-        if (tokensMatch(queryTokens, entryTokens)) {
-          results.add(entry);
-        }
-        if (results.size === this.maxResults) {
-          return Array.from(results);
-        }
+  private findMatches(query: ReadonlyArray<string>) {
+    const results: Array<TypeaheadDataSourceEntry<T>> = [];
+    if (!query.length || this.maxResults <= 0) {
+      return results;
+    }
+
+    // Reject an impossible later word before walking a popular first prefix.
+    for (let i = 1; i < query.length; i++) {
+      const key = bucketKey(query[i]);
+      if (!this.entryBuckets.has(key) && !this.keywordBuckets.has(key)) {
+        return results;
       }
     }
-
-    if (this.keywordBuckets.size) {
-      for (const bucket of [eligibleEntries, this.keywordBuckets.get(firstCharCode)]) {
-        if (!bucket) {
+    const key = bucketKey(query[0]);
+    const labels = this.entryBuckets.get(key);
+    const fallback: Array<TypeaheadDataSourceEntry<T>> = [];
+    if (labels) {
+      for (const { entry } of labels.slots) {
+        if (!entry) {
           continue;
         }
-        for (const entry of bucket) {
-          if (
-            entry.keywordTokens.length &&
-            !results.has(entry) &&
-            tokensMatch(queryTokens, [...entry.tokens, ...entry.keywordTokens])
-          ) {
-            results.add(entry);
+        const matched = matchTokens(query, entry.tokens, 0);
+        if (matched === query.length) {
+          results.push(entry);
+          if (results.length === this.maxResults) {
+            return results;
           }
-          if (results.size === this.maxResults) {
-            return Array.from(results);
-          }
+        } else if (
+          entry.keywordTokens.length &&
+          fallback.length !== this.maxResults &&
+          matchTokens(query, entry.keywordTokens, matched) === query.length
+        ) {
+          fallback.push(entry);
         }
       }
     }
 
-    return Array.from(results);
+    // Label matches outrank matches that need aliases, even from earlier batches.
+    for (const entry of fallback) {
+      results.push(entry);
+      if (results.length === this.maxResults) {
+        return results;
+      }
+    }
+    const keywords = this.keywordBuckets.get(key);
+    if (keywords) {
+      for (const { entry } of keywords.slots) {
+        if (!entry) {
+          continue;
+        }
+        if (matchTokens(query, entry.keywordTokens, 0) === query.length) {
+          results.push(entry);
+          if (results.length === this.maxResults) {
+            break;
+          }
+        }
+      }
+    }
+    return results;
   }
 
   addQueryCallback(callback: QueryCallback<T>) {
@@ -199,38 +230,52 @@ export class TypeaheadDataSource<T> {
   clearQueryCache() {
     this.previousQueries.clear();
   }
+}
 
-  private insertEntry(
-    buckets: Map<number, Set<TypeaheadDataSourceEntry<T>>>,
-    key: number,
-    entry: TypeaheadDataSourceEntry<T>,
-  ) {
-    const bucket = buckets.get(key) ?? new Set();
-    if (!buckets.has(key)) {
-      buckets.set(key, bucket);
-    }
-    if (!bucket.has(entry)) {
-      bucket.add(entry);
+// Short queries use the initial code point. Longer ones share a fixed-width
+// prefix to bound index size. startsWith verifies the full token in both cases.
+function bucketKey(token: string) {
+  return token.length >= PREFIX_LENGTH ? token.slice(0, PREFIX_LENGTH) : token.codePointAt(0)!;
+}
+
+function insertToken<T>(buckets: Buckets<T>, token: string, slot: Slot<T>) {
+  insertEntry(buckets, token.codePointAt(0)!, slot);
+  if (token.length >= PREFIX_LENGTH) {
+    insertEntry(buckets, bucketKey(token), slot);
+  }
+}
+
+function insertEntry<T>(buckets: Buckets<T>, key: number | string, slot: Slot<T>) {
+  const bucket = buckets.get(key);
+  if (!bucket) {
+    buckets.set(key, { removed: 0, slots: [slot] });
+  } else if (bucket.slots.at(-1) !== slot) {
+    // Repeated initials and prefixes for one entry are consecutive at its rank.
+    bucket.slots.push(slot);
+  }
+}
+
+// Compact once a quarter of a bucket is empty to amortize the scan across updates.
+function removeEntry<T>(buckets: Buckets<T>, keys: Set<number | string>) {
+  for (const key of keys) {
+    const bucket = buckets.get(key)!;
+    bucket.removed++;
+    if (bucket.removed === bucket.slots.length) {
+      buckets.delete(key);
+    } else if (bucket.removed * 4 >= bucket.slots.length) {
+      bucket.slots = bucket.slots.filter((slot) => slot.entry);
+      bucket.removed = 0;
     }
   }
 }
 
-function tokensMatch(queryTokens: ReadonlyArray<string>, entryTokens: ReadonlyArray<string>) {
-  const numQueryTokens = queryTokens.length;
-  const numEntryTokens = entryTokens.length;
-  let checked = 0;
-  let matched = 0;
-
-  while (matched < numQueryTokens && checked < numEntryTokens) {
-    const queryToken = queryTokens[matched];
-    const entryToken = entryTokens[checked];
-    if (entryToken.startsWith(queryToken) && ++matched === numQueryTokens) {
-      return true;
+function matchTokens(query: ReadonlyArray<string>, tokens: ReadonlyArray<string>, matched: number) {
+  for (const token of tokens) {
+    if (token.startsWith(query[matched]) && ++matched === query.length) {
+      break;
     }
-    checked++;
   }
-
-  return matched === numQueryTokens;
+  return matched;
 }
 
 export class TypeaheadDataSourceEntry<T> {
@@ -244,6 +289,11 @@ export class TypeaheadDataSourceEntry<T> {
     keywords: ReadonlyArray<string> = [],
   ) {
     this.tokens = parseSearchTokens(text);
-    this.keywordTokens = keywords.flatMap(parseSearchTokens);
+    this.keywordTokens =
+      keywords.length === 0
+        ? []
+        : keywords.length === 1
+          ? parseSearchTokens(keywords[0])
+          : keywords.flatMap(parseSearchTokens);
   }
 }

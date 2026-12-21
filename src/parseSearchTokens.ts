@@ -23,16 +23,27 @@ const LatinReplacements = new Map([
 ]);
 
 export default function parseSearchTokens(value: string): ReadonlyArray<string> {
+  if (/^\p{ASCII}*$/u.test(value)) {
+    return (
+      value
+        .toLowerCase()
+        .replaceAll(/["']/gu, '')
+        .match(/[a-z0-9]+|[&+]/gu) ?? []
+    );
+  }
+
   return (
     value
       .normalize('NFC')
       .toLowerCase()
-      .replaceAll(/\p{Script=Latin}\p{M}*/gu, (value) =>
-        Array.from(
-          value.normalize('NFKD').toLowerCase().replaceAll(/\p{M}/gu, ''),
-          (character) => LatinReplacements.get(character) ?? character,
-        ).join(''),
-      )
+      // Plain ASCII letters need no folding, but marks on them still do.
+      .replaceAll(/[a-z]\p{M}+|(?![a-z])\p{Script=Latin}\p{M}*/gu, (letter) => {
+        let result = '';
+        for (const character of letter.normalize('NFKD').toLowerCase().replaceAll(/\p{M}/gu, '')) {
+          result += LatinReplacements.get(character) ?? character;
+        }
+        return result;
+      })
       .normalize('NFC')
       .replaceAll(/["'’‘]/gu, '')
       .match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}\u200c\u200d]*|[&+]/gu) || []

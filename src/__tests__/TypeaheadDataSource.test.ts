@@ -194,6 +194,7 @@ test.each<[string, ReadonlyArray<string>]>([
   ['Ǆ Ĳ', ['dz', 'ij']],
   ['８½ ١٢٣', ['８½', '١٢٣']],
   ['İSTANBUL', ['istanbul']],
+  ['X\u0301\u0327 Αθήνα', ['x', 'αθήνα']],
   ['  Alpha\tBravo\n ', ['alpha', 'bravo']],
   ['Hello-World', ['hello', 'world']],
   ['Hello·World', ['hello', 'world']],
@@ -350,6 +351,77 @@ test('does not count a text and alias match twice toward the limit', () => {
   const alias = new TypeaheadDataSourceEntry('Bravo', '2', null, ['Alpha']);
   dataSource.addEntries([text, alias]);
   expect(dataSource.getQueryResults('al')).toEqual([text, alias]);
+});
+
+test('longer prefixes retain the rank of the first word with the same initial', () => {
+  const source = createTestDataSource(['Alpine Amber', 'Amber Hill', 'Blue Amber', 'Amber Amber']);
+  for (const query of ['am', 'amb', 'amber']) {
+    expect(flatten(source.getQueryResults(query))).toEqual([
+      'Alpine Amber',
+      'Amber Hill',
+      'Amber Amber',
+      'Blue Amber',
+    ]);
+  }
+  expect(flatten(source.getQueryResults('amber amb'))).toEqual(['Amber Amber']);
+  expect(source.getQueryResults('amberz')).toEqual([]);
+});
+
+test('ranks shared initials ahead of alias-only hits and leaves room for later labels', () => {
+  const source = new TypeaheadDataSource<null>(null, 3);
+  const alias = new TypeaheadDataSourceEntry('Blue', '1', null, ['Amber']);
+  const shared = new TypeaheadDataSourceEntry('Alpine', '2', null, ['Amber', 'Amber']);
+  const other = new TypeaheadDataSourceEntry('Atlas', '3', null, ['Amber']);
+  const label = new TypeaheadDataSourceEntry('Amber', '4', null, ['Amber']);
+  source.addEntries([alias, shared, other]);
+  expect(source.getQueryResults('amb')).toEqual([shared, other, alias]);
+  source.addEntries([label]);
+  expect(source.getQueryResults('amber')).toEqual([label, shared, other]);
+  expect(source.getQueryResults('alp amb amb')).toEqual([shared]);
+  expect(source.getQueryResults('amber amber')).toEqual([shared, label]);
+});
+
+test('replaces every prefix of repeated words and aliases without removing neighbors', () => {
+  const source = new TypeaheadDataSource<null>();
+  const neighbor = new TypeaheadDataSourceEntry('Alpine', '2', null);
+  source.addEntries([
+    new TypeaheadDataSourceEntry('Alpha Alpha', '1', null, ['Amber', 'Ocean']),
+    neighbor,
+  ]);
+  const replacement = new TypeaheadDataSourceEntry('𠮷野家', '1', null, ['Tokyo']);
+  source.updateEntry(replacement);
+  for (const query of ['a', 'alp']) {
+    expect(source.getQueryResults(query)).toEqual([neighbor]);
+  }
+  for (const query of ['o', 'ocean', 'amber', '𠮸野']) {
+    expect(source.getQueryResults(query)).toEqual([]);
+  }
+  for (const query of ['𠮷', '𠮷野', 'tok', '𠮷野 tok']) {
+    expect(source.getQueryResults(query)).toEqual([replacement]);
+  }
+});
+
+test('repeated updates preserve order and skip replaced entries in shared buckets', () => {
+  const source = new TypeaheadDataSource<number>(null, 20);
+  const entries = Array.from(
+    { length: 12 },
+    (_, i) => new TypeaheadDataSourceEntry('Alpha Alpine', String(i), i, ['Alps', 'Ocean Ocean']),
+  );
+  source.addEntries(entries);
+  const other = new TypeaheadDataSource<number>(null, 20);
+  other.addEntries(entries);
+  const ordered = entries.slice();
+  for (let i = 0; i < 24; i++) {
+    const previous = ordered.shift()!;
+    const next = new TypeaheadDataSourceEntry('Alpha', previous.value, i + 12, ['Alps', 'Ocean']);
+    source.updateEntry(next);
+    ordered.push(next);
+    for (const query of ['a', 'alp', 'alps', 'ocean']) {
+      expect(source.getQueryResults(query)).toEqual(ordered);
+    }
+    expect(source.getQueryResults('ocean ocean')).toEqual(entries.slice(i + 1));
+  }
+  expect(other.getQueryResults('alp')).toEqual(entries);
 });
 
 test('deduplicates by original ID, not normalized text', () => {
