@@ -3,6 +3,11 @@ minimumReleaseAgeExclude:
   - '@voidzero-dev/*'
   - vite-plus
 
-peerDependencyRules:
-  allowedVersions:
-    vite: '*'
+overrides:
+  'vite:peer': '*'
+  vite@*: 'catalog:'
+  vitest@*: 'catalog:'
+catalog:
+  vite: npm:@voidzero-dev/vite-plus-core@8.4.4001
+  vitest: 5.1.2
+  vite-plus: 1.11.1
